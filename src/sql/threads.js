@@ -6,9 +6,14 @@ export const PAGE_SIZE = 8;
 // Filter and order for each tab. Search applies the same filter but orders by rank.
 export const TABS = {
   latest: { where: "", order: "t.is_pinned DESC, t.last_activity_at DESC, t.id" },
+  // Top = engagement: comments + likes on those comments + the vote score + views, highest first.
+  // A plain sum, by product decision. Ties go to the most recently active thread.
   top: {
     where: "AND t.last_activity_at > now() - interval '30 days'",
-    order: "t.like_count DESC, t.last_activity_at DESC, t.id",
+    order: `(t.comment_count + t.like_count + t.view_count
+             + (SELECT COALESCE(sum(cm.like_count), 0) FROM forum_comments cm
+                WHERE cm.thread_id = t.id AND NOT cm.is_deleted)) DESC,
+            t.last_activity_at DESC, t.id`,
   },
   unanswered: { where: "AND t.comment_count = 0", order: "t.created_at ASC, t.id" },
 };
