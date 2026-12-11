@@ -2,6 +2,7 @@ import { Router } from "express";
 import sanitizeHtml from "sanitize-html";
 import { pool } from "../config/db.js";
 import { requireMember, requireProfile } from "../middleware/auth.js";
+import { logAdmin } from "../sql/adminLog.js";
 import { authorColumns, authorJoin, mapAuthor } from "../sql/author.js";
 import {
   PAGE_SIZE,
@@ -296,21 +297,40 @@ router.post("/", requireMember, requireProfile, async (req, res) => {
 
   // Resolve category and check admin_post_only.
   const catResult = await pool.query(
-    `SELECT id, admin_post_only FROM forum_categories WHERE slug = $1`,
+    `SELECT id, slug, admin_post_only FROM forum_categories WHERE slug = $1`,
     [categorySlug]
   );
   if (catResult.rowCount === 0) return res.status(400).json({ error: "Category not found." });
   const cat = catResult.rows[0];
-  if (cat.admin_post_only) return res.status(403).json({ error: "Members cannot post in Announcements." });
+  if (cat.admin_post_only && !req.user.isAdmin)
+    return res.status(403).json({ error: "Only admins can post in this category." });
 
-  const { rows } = await pool.query(
-    `INSERT INTO forum_threads (category_id, author_id, title, body, image_url)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, title, created_at`,
-    [cat.id, req.user.id, title.trim(), cleanBody, cleanImageUrl]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
 
-  res.status(201).json(rows[0]);
+    const { rows } = await client.query(
+      `INSERT INTO forum_threads (category_id, author_id, title, body, image_url)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, title, created_at`,
+      [cat.id, req.user.id, title.trim(), cleanBody, cleanImageUrl]
+    );
+
+    if (cat.admin_post_only && req.user.isAdmin) {
+      await logAdmin(client, req, "thread.create", "thread", rows[0].id, {
+        title: rows[0].title,
+        category: cat.slug,
+      });
+    }
+
+    await client.query("COMMIT");
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 // PUT /api/threads/:id/comments/:commentId/like — one like per member per comment.
@@ -437,6 +457,39 @@ router.post("/:id/comments", requireMember, requireProfile, async (req, res) => 
     throw err;
   } finally {
     client.release();
+  }
+});
+
+// POST /api/threads/:id/report — member reports a thread
+const VALID_REASONS = ["phi", "spam", "harassment", "other"];
+router.post("/:id/report", requireMember, requireProfile, async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) return res.status(404).json({ error: "Thread not found" });
+
+  const { reason } = req.body ?? {};
+  if (!reason || !VALID_REASONS.includes(reason))
+    return res.status(400).json({ error: "reason must be one of: " + VALID_REASONS.join(", ") });
+
+  // Thread must exist, not be deleted, and be visible to this member.
+  const vis = visibilityClause(req);
+  const threadResult = await pool.query(
+    `SELECT t.id FROM forum_threads t
+     JOIN forum_categories c ON c.id = t.category_id
+     WHERE t.id = $1 AND NOT t.is_deleted ${vis}`,
+    [id]
+  );
+  if (threadResult.rowCount === 0) return res.status(404).json({ error: "Thread not found" });
+
+  try {
+    await pool.query(
+      `INSERT INTO forum_reports (reporter_id, thread_id, reason)
+       VALUES ($1, $2, $3)`,
+      [req.user.id, id, reason]
+    );
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    if (err.code === "23505") return res.status(409).json({ error: "You have already reported this thread." });
+    throw err;
   }
 });
 

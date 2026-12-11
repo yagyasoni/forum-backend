@@ -54,6 +54,13 @@ export function requireMember(req, res, next) {
   next();
 }
 
+// 401 if not signed in, 403 if not an admin.
+export function requireAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: "Sign in required" });
+  if (!req.user.isAdmin) return res.status(403).json({ error: "Admin access required" });
+  next();
+}
+
 // 403 if signed in but no profile yet.
 export function requireProfile(req, res, next) {
   if (!req.user?.profile) return res.status(403).json({ error: "setup_required" });
