@@ -34,7 +34,7 @@ export const threadFrom = `
 // Base columns — always included.
 export const threadColumns = `
   t.id, t.title, t.image_url, t.is_pinned, t.is_locked, t.view_count, t.comment_count, t.like_count,
-  t.last_activity_at, t.created_at,
+  t.last_activity_at, t.created_at, t.edited_at,
   left(trim(regexp_replace(regexp_replace(t.body, '<[^>]+>', ' ', 'g'), '\\s+', ' ', 'g')), ${EXCERPT_LENGTH + 1}) AS excerpt,
   c.slug AS category_slug, c.name AS category_name,
   ${authorColumns("t")}`;
@@ -81,6 +81,7 @@ export function mapThreadRow(row) {
     likeCount: row.like_count,
     lastActivityAt: row.last_activity_at,
     createdAt: row.created_at,
+    editedAt: row.edited_at ?? null,
     myVote: row.my_vote ?? 0,
     saved: row.saved ?? false,
   };

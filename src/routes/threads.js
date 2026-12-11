@@ -488,7 +488,7 @@ router.post("/:id/report", requireMember, requireProfile, async (req, res) => {
     );
     res.status(201).json({ ok: true });
   } catch (err) {
-    if (err.code === "23505") return res.status(409).json({ error: "You already have an open report on this thread." });
+    if (err.code === "23505") return res.status(409).json({ error: "You have already reported this thread." });
     throw err;
   }
 });

@@ -6,7 +6,8 @@ import { requireMember } from "../middleware/auth.js";
 const router = Router();
 router.use(requireMember);
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// publishing_posts may use integer or UUID ids; accept both safely.
+const SAFE_ID = /^[\w-]{1,64}$/;
 const PAGE_SIZE = 20;
 const EXCERPT_LENGTH = 180;
 
@@ -61,7 +62,7 @@ router.get("/", async (req, res) => {
 // GET /api/announcements/:id — one published announcement with sanitized content
 router.get("/:id", async (req, res) => {
   const { id } = req.params;
-  if (!UUID_RE.test(id)) return res.status(404).json({ error: "Announcement not found" });
+  if (!SAFE_ID.test(id)) return res.status(404).json({ error: "Announcement not found" });
 
   const { rows } = await pool.query(
     `SELECT id, title, category, content, created_at, updated_at

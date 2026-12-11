@@ -4,7 +4,7 @@ import { pool } from "../config/db.js";
 import { requireAdmin } from "../middleware/auth.js";
 import { logAdmin } from "../sql/adminLog.js";
 import { authorColumns, authorJoin, mapAuthor } from "../sql/author.js";
-import { parsePage } from "../sql/threads.js";
+import { mapThreadRow, parsePage, threadColumns, threadFrom } from "../sql/threads.js";
 
 const router = Router();
 router.use(requireAdmin);
@@ -47,16 +47,14 @@ router.put("/threads/:id", async (req, res) => {
   const { id } = req.params;
   if (!validateUuid(id, res)) return;
 
-  const { title, body, categoryId, imageUrl } = req.body ?? {};
-  if (!title && !body && !categoryId && imageUrl === undefined)
+  const { title, body, categorySlug, imageUrl } = req.body ?? {};
+  if (!title && !body && !categorySlug && imageUrl === undefined)
     return res.status(400).json({ error: "Nothing to update." });
 
   if (title !== undefined && (title.length < 1 || title.length > 150))
     return res.status(400).json({ error: "Title must be 1–150 characters." });
   if (body !== undefined && (body.length < 1 || body.length > 20000))
     return res.status(400).json({ error: "Body must be 1–20,000 characters." });
-  if (categoryId !== undefined && !UUID_RE.test(categoryId))
-    return res.status(400).json({ error: "Invalid category id." });
 
   const f = await getFilter();
   const badWord = checkProfanity(f, title, body);
@@ -84,12 +82,14 @@ router.put("/threads/:id", async (req, res) => {
     }
     const old = existing[0];
 
-    if (categoryId) {
-      const { rowCount } = await client.query(`SELECT 1 FROM forum_categories WHERE id = $1`, [categoryId]);
-      if (rowCount === 0) {
+    let resolvedCategoryId;
+    if (categorySlug) {
+      const { rows: catRows } = await client.query(`SELECT id FROM forum_categories WHERE slug = $1`, [categorySlug]);
+      if (catRows.length === 0) {
         await client.query("ROLLBACK");
         return res.status(400).json({ error: "Category not found." });
       }
+      resolvedCategoryId = catRows[0].id;
     }
 
     const sets = [];
@@ -98,7 +98,7 @@ router.put("/threads/:id", async (req, res) => {
 
     if (title !== undefined) { n++; sets.push(`title = $${n}`); params.push(title.trim()); }
     if (body !== undefined) { n++; sets.push(`body = $${n}`); params.push(sanitizeHtml(body, SANITIZE_OPTS)); }
-    if (categoryId !== undefined) { n++; sets.push(`category_id = $${n}`); params.push(categoryId); }
+    if (resolvedCategoryId !== undefined) { n++; sets.push(`category_id = $${n}`); params.push(resolvedCategoryId); }
     if (imageUrl !== undefined) {
       const isS3Url = imageUrl && bucket && imageUrl.startsWith(`https://${bucket}.s3.`);
       const isCdnUrl = imageUrl && cdn && imageUrl.startsWith(cdn.replace(/\/+$/, ""));
@@ -106,29 +106,35 @@ router.put("/threads/:id", async (req, res) => {
       n++; sets.push(`image_url = $${n}`); params.push(cleanImageUrl);
     }
 
-    n++; sets.push(`edited_at = now()`);
+    sets.push(`edited_at = now()`);
     n++; params.push(id);
 
-    const { rows } = await client.query(
-      `UPDATE forum_threads SET ${sets.join(", ")} WHERE id = $${n}
-       RETURNING id, title, body, image_url, is_pinned, is_locked, is_deleted, edited_at, created_at`,
+    await client.query(
+      `UPDATE forum_threads SET ${sets.join(", ")} WHERE id = $${n}`,
       params
     );
 
     const changed = [];
     if (title !== undefined && title.trim() !== old.title) changed.push("title");
     if (body !== undefined) changed.push("body");
-    if (categoryId !== undefined && categoryId !== old.category_id) changed.push("category");
+    if (resolvedCategoryId !== undefined && resolvedCategoryId !== old.category_id) changed.push("category");
     if (imageUrl !== undefined) changed.push("image");
 
     await logAdmin(client, req, "thread.edit", "thread", id, {
       oldTitle: old.title,
-      newTitle: rows[0].title,
+      newTitle: title !== undefined ? title.trim() : old.title,
       changed,
     });
 
     await client.query("COMMIT");
-    res.json(rows[0]);
+
+    // Return the full thread row (with body and editedAt) so the frontend can update in place.
+    const { rows: full } = await pool.query(
+      `SELECT ${threadColumns}, t.body ${threadFrom} AND t.id = $1`,
+      [id]
+    );
+    const row = full[0];
+    res.json({ ...mapThreadRow(row), body: row.body });
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -302,7 +308,7 @@ router.get("/threads", async (req, res) => {
   const [list, count] = await Promise.all([
     pool.query(
       `SELECT t.id, t.title, t.image_url, t.is_pinned, t.is_locked, t.view_count, t.comment_count,
-              t.like_count, t.created_at,
+              t.like_count, t.created_at, t.edited_at,
               c.slug AS category_slug, c.name AS category_name,
               ${authorColumns("t")}
        FROM forum_threads t
@@ -328,6 +334,7 @@ router.get("/threads", async (req, res) => {
       likeCount: r.like_count,
       category: { slug: r.category_slug, name: r.category_name },
       author: mapAuthor(r),
+      editedAt: r.edited_at ?? null,
       createdAt: r.created_at,
     })),
     page,
@@ -464,7 +471,7 @@ router.get("/reports", async (req, res) => {
       status: r.status,
       threadId: r.thread_id,
       threadTitle: r.thread_title,
-      reporterUsername: r.reporter_username,
+      reporter: r.reporter_username,
       openCount: r.open_count,
       createdAt: r.created_at,
       resolvedAt: r.resolved_at,
@@ -581,7 +588,7 @@ router.get("/members", async (req, res) => {
       username: r.username,
       role: r.role,
       status: r.status,
-      isAdmin: r.user_role === "admin",
+      admin: r.user_role === "admin",
       joinedAt: r.joined_at,
       threadCount: r.thread_count,
       commentCount: r.comment_count,
@@ -635,13 +642,28 @@ router.put("/members/:id/status", async (req, res) => {
     await client.query("COMMIT");
 
     const { rows: updated } = await pool.query(
-      `SELECT m.id, m.status, fp.username, fp.role, m.created_at AS joined_at
+      `SELECT m.id, m.status, m.created_at AS joined_at,
+              fp.username, fp.role,
+              u.role AS user_role,
+              (SELECT count(*)::int FROM forum_threads t WHERE t.author_id = m.id AND NOT t.is_deleted) AS thread_count,
+              (SELECT count(*)::int FROM forum_comments c WHERE c.author_id = m.id AND NOT c.is_deleted) AS comment_count
        FROM forum_members m
        LEFT JOIN forum_profiles fp ON fp.user_id = m.id
+       LEFT JOIN users u ON u.id = m.user_id
        WHERE m.id = $1`,
       [id]
     );
-    res.json(updated[0]);
+    const r = updated[0];
+    res.json({
+      id: r.id,
+      username: r.username,
+      role: r.role,
+      status: r.status,
+      admin: r.user_role === "admin",
+      joinedAt: r.joined_at,
+      threadCount: r.thread_count,
+      commentCount: r.comment_count,
+    });
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -676,16 +698,29 @@ router.get("/categories", async (_req, res) => {
 });
 
 // POST /api/admin/categories — create
-const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-router.post("/categories", async (req, res) => {
-  const { name, slug, description, membersOnly, adminPostOnly } = req.body ?? {};
+function nameToSlug(name) {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
 
-  if (!name || !slug) return res.status(400).json({ error: "name and slug required" });
-  if (!SLUG_RE.test(slug)) return res.status(400).json({ error: "slug must be lowercase alphanumeric with hyphens" });
+router.post("/categories", async (req, res) => {
+  const { name, description, membersOnly, adminPostOnly } = req.body ?? {};
+
+  if (!name || !name.trim()) return res.status(400).json({ error: "A category name is required." });
+  const slug = nameToSlug(name);
+  if (!slug) return res.status(400).json({ error: "The name must contain at least one letter or digit." });
 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+
+    const { rowCount: nameExists } = await client.query(
+      `SELECT 1 FROM forum_categories WHERE lower(name) = lower($1)`,
+      [name.trim()]
+    );
+    if (nameExists) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A category with that name already exists." });
+    }
 
     const { rows } = await client.query(
       `INSERT INTO forum_categories (slug, name, description, members_only, admin_post_only)
@@ -707,11 +742,51 @@ router.post("/categories", async (req, res) => {
       sortOrder: rows[0].sort_order,
       membersOnly: rows[0].members_only,
       adminPostOnly: rows[0].admin_post_only,
+      threadCount: 0,
       createdAt: rows[0].created_at,
     });
   } catch (err) {
     await client.query("ROLLBACK");
-    if (err.code === "23505") return res.status(409).json({ error: "A category with that slug already exists." });
+    if (err.code === "23505") return res.status(409).json({ error: "A category with that name already exists." });
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+// PUT /api/admin/categories/order — reorder (must be before :id so Express doesn't match "order" as a UUID)
+router.put("/categories/order", async (req, res) => {
+  const { ids } = req.body ?? {};
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => UUID_RE.test(id)))
+    return res.status(400).json({ error: "ids must be a non-empty array of UUIDs" });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    for (let i = 0; i < ids.length; i++) {
+      await client.query(`UPDATE forum_categories SET sort_order = $1 WHERE id = $2`, [i, ids[i]]);
+    }
+
+    await logAdmin(client, req, "category.reorder", "category", ids[0], {
+      order: ids,
+    });
+
+    await client.query("COMMIT");
+
+    const { rows } = await pool.query(
+      `SELECT c.id, c.slug, c.name, c.description, c.sort_order, c.members_only, c.admin_post_only, c.created_at,
+              (SELECT count(*)::int FROM forum_threads t WHERE t.category_id = c.id AND NOT t.is_deleted) AS thread_count
+       FROM forum_categories c ORDER BY c.sort_order, c.name`
+    );
+    res.json(rows.map((r) => ({
+      id: r.id, slug: r.slug, name: r.name, description: r.description,
+      sortOrder: r.sort_order, membersOnly: r.members_only,
+      adminPostOnly: r.admin_post_only, threadCount: r.thread_count,
+      createdAt: r.created_at,
+    })));
+  } catch (err) {
+    await client.query("ROLLBACK");
     throw err;
   } finally {
     client.release();
@@ -757,71 +832,40 @@ router.put("/categories/:id", async (req, res) => {
     if (sets.length === 0) {
       await client.query("ROLLBACK");
       const { rows } = await pool.query(
-        `SELECT id, slug, name, description, members_only, admin_post_only, sort_order, created_at
-         FROM forum_categories WHERE id = $1`, [id]
+        `SELECT c.id, c.slug, c.name, c.description, c.members_only, c.admin_post_only, c.sort_order, c.created_at,
+                (SELECT count(*)::int FROM forum_threads t WHERE t.category_id = c.id AND NOT t.is_deleted) AS thread_count
+         FROM forum_categories c WHERE c.id = $1`, [id]
       );
       return res.json({
         id: rows[0].id, slug: rows[0].slug, name: rows[0].name, description: rows[0].description,
         sortOrder: rows[0].sort_order, membersOnly: rows[0].members_only,
-        adminPostOnly: rows[0].admin_post_only, createdAt: rows[0].created_at,
+        adminPostOnly: rows[0].admin_post_only, threadCount: rows[0].thread_count, createdAt: rows[0].created_at,
       });
     }
 
     n++; params.push(id);
-    const { rows } = await client.query(
-      `UPDATE forum_categories SET ${sets.join(", ")} WHERE id = $${n}
-       RETURNING id, slug, name, description, members_only, admin_post_only, sort_order, created_at`,
+    await client.query(
+      `UPDATE forum_categories SET ${sets.join(", ")} WHERE id = $${n}`,
       params
     );
 
     await logAdmin(client, req, "category.update", "category", id, {
-      name: rows[0].name,
+      name: name !== undefined ? name.trim() : old.name,
       changed,
-    });
-
-    await client.query("COMMIT");
-    res.json({
-      id: rows[0].id, slug: rows[0].slug, name: rows[0].name, description: rows[0].description,
-      sortOrder: rows[0].sort_order, membersOnly: rows[0].members_only,
-      adminPostOnly: rows[0].admin_post_only, createdAt: rows[0].created_at,
-    });
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-});
-
-// PUT /api/admin/categories/order — reorder
-router.put("/categories/order", async (req, res) => {
-  const { ids } = req.body ?? {};
-  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => UUID_RE.test(id)))
-    return res.status(400).json({ error: "ids must be a non-empty array of UUIDs" });
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-
-    for (let i = 0; i < ids.length; i++) {
-      await client.query(`UPDATE forum_categories SET sort_order = $1 WHERE id = $2`, [i, ids[i]]);
-    }
-
-    await logAdmin(client, req, "category.reorder", "category", ids[0], {
-      order: ids,
     });
 
     await client.query("COMMIT");
 
     const { rows } = await pool.query(
-      `SELECT id, slug, name, description, sort_order, members_only, admin_post_only, created_at
-       FROM forum_categories ORDER BY sort_order, name`
+      `SELECT c.id, c.slug, c.name, c.description, c.members_only, c.admin_post_only, c.sort_order, c.created_at,
+              (SELECT count(*)::int FROM forum_threads t WHERE t.category_id = c.id AND NOT t.is_deleted) AS thread_count
+       FROM forum_categories c WHERE c.id = $1`, [id]
     );
-    res.json(rows.map((r) => ({
-      id: r.id, slug: r.slug, name: r.name, description: r.description,
-      sortOrder: r.sort_order, membersOnly: r.members_only,
-      adminPostOnly: r.admin_post_only, createdAt: r.created_at,
-    })));
+    res.json({
+      id: rows[0].id, slug: rows[0].slug, name: rows[0].name, description: rows[0].description,
+      sortOrder: rows[0].sort_order, membersOnly: rows[0].members_only,
+      adminPostOnly: rows[0].admin_post_only, threadCount: rows[0].thread_count, createdAt: rows[0].created_at,
+    });
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -841,7 +885,7 @@ router.get("/log", async (req, res) => {
   let n = 0;
 
   if (req.query.action) {
-    n++; conditions.push(`l.action = $${n}`); params.push(req.query.action);
+    n++; conditions.push(`(l.action = $${n} OR l.action LIKE $${n} || '.%')`); params.push(req.query.action);
   }
   if (req.query.admin && UUID_RE.test(req.query.admin)) {
     n++; conditions.push(`l.admin_id = $${n}`); params.push(req.query.admin);
@@ -873,7 +917,7 @@ router.get("/log", async (req, res) => {
       targetType: r.target_type,
       targetId: r.target_id,
       detail: r.detail,
-      adminUsername: r.admin_username,
+      admin: r.admin_username,
       createdAt: r.created_at,
     })),
     page,

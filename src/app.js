@@ -49,9 +49,10 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate-limit all writes (20 per minute per user/IP).
+// Rate-limit all writes (20 per minute per user/IP). Admin routes have their own limit.
 app.use((req, res, next) => {
   if (!WRITE_METHODS.has(req.method)) return next();
+  if (req.path.startsWith("/api/admin")) return next();
   return writeRateLimit(req, res, next);
 });
 
