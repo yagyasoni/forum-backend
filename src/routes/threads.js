@@ -460,6 +460,23 @@ router.post("/:id/comments", requireMember, requireProfile, async (req, res) => 
   }
 });
 
+// DELETE /api/threads/:id — the author deletes their own thread.
+// Hidden, not erased: an admin can still see and restore it. Open reports stay open for review.
+// Someone else's thread gets the same 404 as a missing one.
+router.delete("/:id", requireMember, async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) return res.status(404).json({ error: "Thread not found" });
+
+  const { rowCount } = await pool.query(
+    `UPDATE forum_threads SET is_deleted = true
+     WHERE id = $1::uuid AND author_id = $2::uuid AND NOT is_deleted`,
+    [id, req.user.id]
+  );
+  if (rowCount === 0) return res.status(404).json({ error: "Thread not found" });
+
+  res.json({ ok: true });
+});
+
 // POST /api/threads/:id/report — member reports a thread
 const VALID_REASONS = ["phi", "spam", "harassment", "other"];
 router.post("/:id/report", requireMember, requireProfile, async (req, res) => {
