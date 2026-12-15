@@ -59,3 +59,15 @@ export function writeRateLimit(req, res, next) {
   }
   next();
 }
+
+/**
+ * Admin write rate limiter: 120 per minute per admin.
+ */
+export function adminRateLimit(req, res, next) {
+  if (!req.user) return next();
+  const WINDOW = 60 * 1000;
+  if (hit(`admin:${req.user.id}`, 120, WINDOW)) {
+    return res.status(429).json({ error: "Too many admin requests. Slow down." });
+  }
+  next();
+}

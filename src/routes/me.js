@@ -45,6 +45,7 @@ router.get("/", requireMember, async (req, res) => {
     id: u.id,
     email: u.email,
     verified: u.verified,
+    isAdmin: req.user.isAdmin,
     unread: unreadResult.rows[0].unread,
     votes: Object.fromEntries(votesResult.rows.map((v) => [v.thread_id, v.value])),
     likedComments: likesResult.rows.map((l) => l.comment_id),

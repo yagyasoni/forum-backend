@@ -9,8 +9,10 @@ import threadsRouter from "./routes/threads.js";
 import authRouter from "./routes/auth.js";
 import meRouter from "./routes/me.js";
 import uploadRouter from "./routes/upload.js";
+import adminRouter from "./routes/admin.js";
+import announcementsRouter from "./routes/announcements.js";
 import { optionalMember } from "./middleware/auth.js";
-import { writeRateLimit } from "./middleware/rateLimiter.js";
+import { adminRateLimit, writeRateLimit } from "./middleware/rateLimiter.js";
 
 const app = express();
 
@@ -47,9 +49,10 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate-limit all writes (20 per minute per user/IP).
+// Rate-limit all writes (20 per minute per user/IP). Admin routes have their own limit.
 app.use((req, res, next) => {
   if (!WRITE_METHODS.has(req.method)) return next();
+  if (req.path.startsWith("/api/admin")) return next();
   return writeRateLimit(req, res, next);
 });
 
@@ -63,6 +66,8 @@ app.use("/api/threads", threadsRouter);
 app.use("/api/search", searchRouter);
 app.use("/api/lookup", lookupRouter);
 app.use("/api/sitemap", sitemapRouter);
+app.use("/api/announcements", announcementsRouter);
+app.use("/api/admin", adminRateLimit, adminRouter);
 
 app.use((_req, res) => res.status(404).json({ error: "Not found" }));
 
