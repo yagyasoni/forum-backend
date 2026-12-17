@@ -874,6 +874,55 @@ router.put("/categories/:id", async (req, res) => {
   }
 });
 
+// DELETE /api/admin/categories/:id — only an empty category. Every thread needs a category, so
+// threads have to be moved first (Edit on the thread). Deleted threads count too: they can still be
+// restored. How To cannot be deleted; admin-only posting is built around it.
+router.delete("/categories/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!validateUuid(id, res)) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT c.id, c.slug, c.name,
+              (SELECT count(*)::int FROM forum_threads t WHERE t.category_id = c.id AND NOT t.is_deleted) AS live,
+              (SELECT count(*)::int FROM forum_threads t WHERE t.category_id = c.id AND t.is_deleted) AS deleted
+       FROM forum_categories c WHERE c.id = $1 FOR UPDATE OF c`,
+      [id]
+    );
+    const category = rows[0];
+    let refusal = null;
+    if (!category) refusal = [404, "Category not found"];
+    else if (category.slug === "how-to") refusal = [400, "How To cannot be deleted."];
+    else if (category.live > 0)
+      refusal = [409, `Move its ${category.live} ${category.live === 1 ? "thread" : "threads"} to another category first.`];
+    else if (category.deleted > 0)
+      refusal = [409, `It still holds ${category.deleted} deleted ${category.deleted === 1 ? "thread" : "threads"} (Admin, Deleted). Restore and move them first.`];
+    if (refusal) {
+      await client.query("ROLLBACK");
+      return res.status(refusal[0]).json({ error: refusal[1] });
+    }
+
+    // Members who picked it as a favorite simply stop having it.
+    await client.query(
+      `UPDATE forum_profiles SET favorite_category_ids = array_remove(favorite_category_ids, $1::uuid)
+       WHERE $1::uuid = ANY(favorite_category_ids)`,
+      [id]
+    );
+    await client.query(`DELETE FROM forum_categories WHERE id = $1`, [id]);
+    await logAdmin(client, req, "category.delete", "category", id, { name: category.name });
+
+    await client.query("COMMIT");
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
 // ─── Activity Log ───────────────────────────────────────────────────────────
 
 // GET /api/admin/log?page=&action=&admin=
