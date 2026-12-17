@@ -2,6 +2,7 @@ import { Router } from "express";
 import sanitizeHtml from "sanitize-html";
 import { pool } from "../config/db.js";
 import { requireMember, requireProfile } from "../middleware/auth.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import { logAdmin } from "../sql/adminLog.js";
 import { authorColumns, authorJoin, mapAuthor } from "../sql/author.js";
 import {
@@ -25,8 +26,7 @@ const BOT_RE =
   /bot|crawler|spider|slurp|crawling|facebookexternalhit|facebookcatalog|WhatsApp|SkypeUriPreview|Google-InspectionTool|Google-PageRenderer|Mediapartners-Google|Lighthouse|ia_archiver/i;
 
 // A view is not counted when the request comes from a bot, or when the forum frontend says the page
-// it is rendering was requested by one (header X-Forum-No-View: 1, since the frontend's own server
-// is what calls this API).
+// it is rendering was requested by one (header X-Forum-No-View: 1).
 function countsAsView(req) {
   if (req.get("x-forum-no-view") === "1") return false;
   return !BOT_RE.test(req.get("user-agent") ?? "");
@@ -125,21 +125,14 @@ router.get("/:id", async (req, res) => {
 
   const vis = visibilityClause(req);
 
-  // Count the view, or for bots just check the thread is visible.
-  const found = countsAsView(req)
-    ? await pool.query(
-        `UPDATE forum_threads t SET view_count = t.view_count + 1
-         FROM forum_categories c
-         WHERE t.id = $1 AND c.id = t.category_id AND NOT t.is_deleted ${vis}
-         RETURNING t.id`,
-        [id]
-      )
-    : await pool.query(
-        `SELECT t.id FROM forum_threads t
-         JOIN forum_categories c ON c.id = t.category_id
-         WHERE t.id = $1 AND NOT t.is_deleted ${vis}`,
-        [id]
-      );
+  // Reading a thread never counts a view: the reader's browser does that with POST /:id/view,
+  // once per person. Page renders, link prefetches and bots therefore add nothing.
+  const found = await pool.query(
+    `SELECT t.id FROM forum_threads t
+     JOIN forum_categories c ON c.id = t.category_id
+     WHERE t.id = $1 AND NOT t.is_deleted ${vis}`,
+    [id]
+  );
   if (found.rowCount === 0) return res.status(404).json({ error: "Thread not found" });
 
   const mc = req.user ? memberColumns(2) : "";
@@ -152,6 +145,44 @@ router.get("/:id", async (req, res) => {
   const row = threadResult.rows[0];
   if (!row) return res.status(404).json({ error: "Thread not found" });
   res.json({ thread: { ...mapThreadRow(row), body: row.body }, comments });
+});
+
+// POST /api/threads/:id/view — the reader's browser reports that a person opened the thread.
+// Counted once per person: a member by their account, a visitor by the browser's device id (the
+// same X-Forum-Voter id used for votes). Bots are not counted. Returns the thread's view count.
+const VIEWER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const viewRateLimit = rateLimit({ windowMs: 60_000, max: 60, key: (req) => req.ip });
+router.post("/:id/view", viewRateLimit, async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) return res.status(404).json({ error: "Thread not found" });
+
+  const device = String(req.headers["x-forum-voter"] ?? "");
+  const viewer = req.user ? `m:${req.user.id}` : VIEWER_RE.test(device) ? `d:${device}` : null;
+  const counts = viewer !== null && countsAsView(req);
+
+  // One statement: find the visible thread, record this person once, and add 1 only for a new row.
+  const { rows } = await pool.query(
+    `WITH thread AS (
+       SELECT t.id, t.view_count FROM forum_threads t
+       JOIN forum_categories c ON c.id = t.category_id
+       WHERE t.id = $1 AND NOT t.is_deleted ${visibilityClause(req)}
+     ),
+     seen AS (
+       INSERT INTO forum_thread_views (thread_id, viewer)
+       SELECT id, $2 FROM thread WHERE $3
+       ON CONFLICT DO NOTHING
+       RETURNING thread_id
+     ),
+     bumped AS (
+       UPDATE forum_threads SET view_count = view_count + 1
+       WHERE id IN (SELECT thread_id FROM seen)
+       RETURNING view_count
+     )
+     SELECT COALESCE((SELECT view_count FROM bumped), view_count) AS view_count FROM thread`,
+    [id, viewer ?? "", counts]
+  );
+  if (rows.length === 0) return res.status(404).json({ error: "Thread not found" });
+  res.json({ viewCount: rows[0].view_count });
 });
 
 // GET /api/threads/:id/comments

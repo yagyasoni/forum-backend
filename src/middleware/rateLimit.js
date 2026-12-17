@@ -1,7 +1,7 @@
 // Small in-memory rate limiter for write endpoints. One process, one map; enough for now.
-// `max` requests per `windowMs` per key (IP plus voter id when present), else 429.
+// `max` requests per `windowMs` per key (IP plus voter id when present, or `key(req)`), else 429.
 
-export function rateLimit({ windowMs = 60_000, max = 60 } = {}) {
+export function rateLimit({ windowMs = 60_000, max = 60, key: keyOf } = {}) {
   const hits = new Map(); // key -> timestamps within the window
 
   // Drop stale keys now and then so the map cannot grow without bound.
@@ -15,7 +15,7 @@ export function rateLimit({ windowMs = 60_000, max = 60 } = {}) {
   }, windowMs).unref();
 
   return (req, res, next) => {
-    const key = `${req.ip}|${req.get("x-forum-voter") ?? ""}`;
+    const key = keyOf ? keyOf(req) : `${req.ip}|${req.get("x-forum-voter") ?? ""}`;
     const now = Date.now();
     const fresh = (hits.get(key) ?? []).filter((t) => t > now - windowMs);
     if (fresh.length >= max) {

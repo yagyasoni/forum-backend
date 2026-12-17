@@ -7,12 +7,12 @@ const router = Router();
 const MAX_THREADS = 45000;
 
 // GET /api/sitemap
-// Every public thread (not deleted, not in a members-only category) with the time it last changed,
-// plus the public categories. Used only by the forum frontend to build sitemap.xml.
+// Every public thread (not deleted, not in a members-only category) with its title (for the
+// thread's readable address) and the time it last changed, plus the public categories. Used only by the forum frontend to build sitemap.xml.
 router.get("/", async (_req, res) => {
   const [threads, categories] = await Promise.all([
     pool.query(
-      `SELECT t.id, t.last_activity_at
+      `SELECT t.id, t.title, t.last_activity_at
        FROM forum_threads t
        JOIN forum_categories c ON c.id = t.category_id
        WHERE NOT t.is_deleted AND NOT c.members_only
@@ -31,7 +31,7 @@ router.get("/", async (_req, res) => {
   ]);
 
   res.json({
-    threads: threads.rows.map((t) => ({ id: t.id, lastActivityAt: t.last_activity_at })),
+    threads: threads.rows.map((t) => ({ id: t.id, title: t.title, lastActivityAt: t.last_activity_at })),
     categories: categories.rows.map((c) => ({ slug: c.slug, lastActivityAt: c.last_activity_at })),
   });
 });
